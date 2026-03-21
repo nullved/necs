@@ -1,9 +1,30 @@
 [package]
 name = "necs"
-version = "0.1.0"
 edition = "2024"
+version = "0.2.0"
+description = "An ECS implementation, primarily serving as a learning project"
+license = "MIT"
+repository = "https://github.com/nullved/necs"
+keywords = ["ecs", "entity"]
+categories = ["game-engines", "data-structures"]
 
 [features]
 archetypes = []
 
 [dependencies]
+
+[[example]]
+name = "complicated-damage"
+required-features = ["archetypes"]
+
+[[example]]
+name = "query"
+required-features = ["archetypes"]
+
+[[example]]
+name = "bundle"
+required-features = ["archetypes"]
+
+[[example]]
+name = "advanced_queries"
+required-features = ["archetypes"]

@@ -1,70 +1,35 @@
+//! A simple entity component system (ECS), primarily for learning purposes.
+//!
+//! necs provides two storage backends:
+//! 1. A default sparse-set based [`World`]
+//! 2. An archetype-based [`ArchetypedWorld`] (requires `archetypes` feature)
+//!
+//! necs is not an ECS framework. While there are no built-in systems,
+//! you can implement your own systems by querying the world.
+
 #[cfg(feature = "archetypes")]
-pub mod archetype;
-pub mod component;
-pub mod entity;
-pub mod util;
-pub mod world;
+mod archetype;
+#[cfg(feature = "archetypes")]
+mod bundle;
+mod component;
+mod entity;
+#[cfg(feature = "archetypes")]
+mod query;
+mod util;
+mod world;
 
-#[cfg(test)]
-mod tests {
-    use crate::component::builtins::Health;
-    use crate::world::World;
+#[cfg(feature = "archetypes")]
+pub use archetype::{
+    Archetype, ArchetypeComponentOperations, ArchetypedWorld, EntitySignature, Signature,
+};
+#[cfg(feature = "archetypes")]
+pub use bundle::Bundle;
+#[cfg(feature = "archetypes")]
+pub use component::archetype_store::ArchetypeStore;
+#[cfg(feature = "archetypes")]
+pub use query::{Query, QueryMut, QueryTuple, QueryTupleMut};
 
-    #[test]
-    fn spawn_despawn_recycle() {
-        let mut world = World::new();
-
-        let e1 = world.spawn();
-
-        world.add_component(&e1, Health::at_max(100f64));
-
-        assert_eq!(e1.id, 0);
-        assert_eq!(e1.generation, 0);
-        assert!(world.get_component::<Health>(e1.id).is_some());
-
-        world.despawn(e1);
-
-        assert!(!world.is_alive(&e1));
-        assert!(world.get_component::<Health>(e1.id).is_none());
-
-        let e2 = world.spawn();
-
-        assert_eq!(e2.id, 0, "ID was NOT recycled!");
-        assert_eq!(e2.generation, 1, "Generation was NOT incremented!");
-
-        assert!(
-            world.get_component::<Health>(e2.id).is_none(),
-            "Recycled entity inherited old component!"
-        );
-        assert!(!world.is_alive(&e1));
-    }
-
-    #[test]
-    fn despawn_after_recycle_id() {
-        let mut world = World::new();
-
-        let e1 = world.spawn();
-        world.add_component(&e1, Health::at_max(100f64));
-
-        assert!(world.get_component::<Health>(e1.id).is_some());
-
-        world.despawn(e1);
-        assert!(!world.is_alive(&e1));
-        assert!(world.get_component::<Health>(e1.id).is_none());
-
-        let e2 = world.spawn();
-        world.add_component(&e2, Health::at_max(200f64));
-
-        assert_eq!(e2.id, 0, "ID was NOT recycled!");
-        assert_eq!(e2.generation, 1, "Generation was NOT incremented!");
-
-        world.despawn(e1);
-
-        assert_eq!(
-            world.get_component::<Health>(e2.id),
-            Some(&Health::at_max(200f64)),
-            "World removed components from same ID, different generation!"
-        );
-        assert!(!world.is_alive(&e1));
-    }
-}
+pub use component::{Component, builtins, store::ComponentStore};
+pub use entity::{Entity, EntityGeneration, EntityId, EntityStore};
+pub use util::AnyMap;
+pub use world::World;

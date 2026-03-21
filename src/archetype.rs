@@ -1,16 +1,51 @@
-use crate::component::Component;
+//! Provides an archetype-based storage model for the ECS.
+//!
+//! This module is only available when the `archetypes` feature is enabled.
+//!
+//! An archetype is a collection of entities that all have the same set of component types.
+//! This storage model can provide better performance for iteration due to data locality,
+//! at the cost of slower entity creation/destruction and component addition/removal,
+//! as entities may need to be moved between archetypes.
+//!
+//! To get started, create a new [`ArchetypedWorld`].
+use crate::bundle::Bundle;
+use crate::component::{Component, archetype_store::ArchetypeStore};
 use crate::entity::{Entity, EntityId, EntityStore};
+use crate::query::{QueryTuple, QueryTupleMut};
+use crate::{Query, QueryMut};
 use std::any::{Any, TypeId};
 use std::collections::{BTreeSet, HashMap};
 
+#[macro_export]
+macro_rules! types {
+    ($($t:ty),*) => {
+        &[$(TypeId::of::<$t>()),*]
+    };
+}
+
+#[macro_export]
+macro_rules! typeid {
+    ($($t:ty)*) => {
+        $(TypeId::of::<$t>()),*
+    };
+}
+
 #[derive(Debug, Default)]
+/// Represents a collection of entities that all share the same set of component types.
+///
+/// An `Archetype` stores components of the same type contiguously in memory,
+/// which allows for highly efficient, cache-friendly iteration.
 pub struct Archetype {
     columns: HashMap<TypeId, Box<dyn Any>>,
     entities: Vec<Entity>,
 }
 
 impl Archetype {
-    pub fn new(types: &Signature, registry: &HashMap<TypeId, ComponentInfo>) -> Self {
+    /// Creates a new `Archetype` for a given component signature, using a registry to construct the columns.
+    pub fn new(
+        types: &Signature,
+        registry: &HashMap<TypeId, ArchetypeComponentOperations>,
+    ) -> Self {
         let mut columns = HashMap::new();
 
         for tid in types {
@@ -26,271 +61,215 @@ impl Archetype {
         }
     }
 
+    /// Adds an [`Entity`] to this archetype's entity list.
+    pub fn push_entity(&mut self, entity: Entity) {
+        self.entities.push(entity);
+    }
+
+    /// Retrieves the [`Entity`] handle at a specific row index within the archetype.
+    pub fn get_entity(&self, idx: EntityId) -> &Entity {
+        &self.entities[idx]
+    }
+
+    /// Removes an [`Entity`] from the archetype by swapping it with the last one.
+    /// This is a O(1) operation.
+    pub fn swap_remove_entity(&mut self, idx: usize) {
+        self.entities.swap_remove(idx);
+    }
+
+    /// Internal helper: Bypasses the borrow checker to get a raw pointer to a column.
+    /// Safety is enforced by the Query System ensuring unique [`TypeId`]s.
+    pub unsafe fn get_column_raw(&self, id: TypeId) -> Option<*const dyn Any> {
+        self.columns
+            .get(&id)
+            .map(|col| col.as_ref() as *const dyn Any)
+    }
+
+    /// Internal helper: Bypasses the borrow checker to get a raw pointer to a column.
+    /// Safety is enforced by the Query System ensuring unique [`TypeId`]s
+    pub unsafe fn get_column_mut_raw(&mut self, id: TypeId) -> Option<*mut dyn Any> {
+        self.columns
+            .get_mut(&id)
+            .map(|col| col.as_mut() as *mut dyn Any)
+    }
+
+    /// Gets an immutable, type-erased reference to a component column by its [`TypeId`].
+    pub fn get_column_by_typeid(&self, type_id: &TypeId) -> Option<&dyn Any> {
+        self.columns.get(type_id).map(|col| col.as_ref())
+    }
+
+    /// Gets a immutable, type-erased reference to a component column by its type [`T`].
+    pub fn get_column<T: Component>(&self) -> Option<&Vec<T>> {
+        self.columns
+            .get(&typeid!(T))
+            .and_then(|col| col.downcast_ref::<Vec<T>>())
+    }
+
+    /// Gets a mutable, type-erased reference to a component column by its [`TypeId`].
+    pub fn get_column_mut_by_typeid(&mut self, type_id: &TypeId) -> Option<&mut dyn Any> {
+        self.columns.get_mut(type_id).map(|col| col.as_mut())
+    }
+
+    /// Gets a mutable, type-erased reference to a component column by its type [`T`].
+    pub fn get_mut<T: Component>(&mut self) -> Option<&mut Vec<T>> {
+        self.columns
+            .get_mut(&typeid!(T))
+            .and_then(|col| col.downcast_mut::<Vec<T>>())
+    }
+
+    /// Returns the number of entities in this archetype.
     pub fn len(&self) -> usize {
         self.entities.len()
     }
 }
 
-pub struct ComponentInfo {
-    pub move_fn: fn(&mut dyn Any, &mut dyn Any, usize),
+/// A collection of type-erased function pointers for managing a specific component type.
+///
+/// This is used by the archetype store to move components between archetypes and perform
+/// other operations without knowing the concrete component type at compile time.
+pub struct ArchetypeComponentOperations {
+    /// A function pointer to move a component from one archetype's column to another.
+    pub move_fn: fn(&mut dyn Any, &mut dyn Any, EntityId),
+    /// A function pointer to create a new, empty [`Vec<T>`] for a component column.
     pub create_vec_fn: fn() -> Box<dyn Any>,
-    pub remove_fn: fn(&mut dyn Any, usize),
+    /// A function pointer to remove a component from a column.
+    pub remove_fn: fn(&mut dyn Any, EntityId),
+    pub register_fn: fn(&mut ArchetypeStore),
 }
 
-type Signature = BTreeSet<TypeId>;
-type EntitySignature = (Signature, usize);
+/// A set of [`TypeId`]s representing the unique combination of components for an archetype.
+///
+/// A [`BTreeSet`] is used to ensure that signatures are canonical and comparable.
+pub type Signature = BTreeSet<TypeId>;
+/// A tuple containing an entity's component [`Signature`] and its row index within the archetype.
+pub type EntitySignature = (Signature, EntityId);
 
 #[derive(Default)]
-pub struct ArchetypeStore {
-    pub archetypes: HashMap<Signature, Archetype>,
-    pub registry: HashMap<TypeId, ComponentInfo>,
-    pub entity_signatures: HashMap<EntityId, EntitySignature>,
-}
-
-impl ArchetypeStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn register_component<T: Component>(&mut self) {
-        let type_id = TypeId::of::<T>();
-        self.registry.entry(type_id).or_insert(ComponentInfo {
-            create_vec_fn: || Box::new(Vec::<T>::new()),
-            move_fn: |src, dst, idx| {
-                let src_vec = src.downcast_mut::<Vec<T>>().expect("Source type mismatch!");
-                let dst_vec = dst
-                    .downcast_mut::<Vec<T>>()
-                    .expect("Destination type mismatch!");
-                let element = src_vec.swap_remove(idx);
-                dst_vec.push(element);
-            },
-            remove_fn: |any, idx| {
-                let vec = any.downcast_mut::<Vec<T>>().expect("Remove type mismatch!");
-                vec.swap_remove(idx);
-            },
-        });
-    }
-
-    pub fn spawn_entity(&mut self, entity: Entity) {
-        let sig = Signature::default();
-        let arch = self
-            .archetypes
-            .entry(sig.clone())
-            .or_insert_with(|| Archetype::new(&sig, &self.registry));
-
-        self.entity_signatures
-            .insert(entity.id, (sig, arch.entities.len()));
-        arch.entities.push(entity);
-    }
-
-    pub fn despawn_entity(&mut self, entity: &Entity) -> bool {
-        if let Some((sig, idx)) = self.entity_signatures.remove(&entity.id) {
-            let arch = self.archetypes.get_mut(&sig).expect("Archetype missing!");
-
-            // 1. Remove components from all columns
-            for type_id in &sig {
-                let col = arch.columns.get_mut(type_id).expect("Column missing!");
-                let info = self.registry.get(type_id).expect("Component info missing!");
-                (info.remove_fn)(col.as_mut(), idx);
-            }
-
-            // 2. Remove entity handle and handle update
-            arch.entities.swap_remove(idx);
-            if idx < arch.len() {
-                let moved_entity = arch.entities[idx];
-                if let Some(esig) = self.entity_signatures.get_mut(&moved_entity.id) {
-                    esig.1 = idx;
-                }
-            }
-
-            return true;
-        }
-
-        false
-    }
-
-    pub fn add_component<T: Component>(&mut self, entity: &Entity, component: T) {
-        self.register_component::<T>();
-
-        let (old_sig, old_idx) = self
-            .entity_signatures
-            .get(&entity.id)
-            .cloned()
-            .expect("Entity not found!");
-
-        let mut new_sig = old_sig.clone();
-        let t_type_id = TypeId::of::<T>();
-        new_sig.insert(t_type_id);
-
-        // Case 1: Entity already has the component, just update it
-        if new_sig == old_sig {
-            let arch = self.archetypes.get_mut(&old_sig).unwrap();
-            let col = arch
-                .columns
-                .get_mut(&t_type_id)
-                .unwrap()
-                .downcast_mut::<Vec<T>>()
-                .unwrap();
-            col[old_idx] = component;
-            return;
-        }
-
-        // Case 2: Migration needed.
-        self.migrate_components::<T>(entity, old_sig, old_idx, new_sig, Some(Box::new(component)));
-    }
-
-    pub fn remove_component<T: Component>(&mut self, entity: &Entity) {
-        self.register_component::<T>();
-
-        let (old_sig, old_idx) = self
-            .entity_signatures
-            .get(&entity.id)
-            .cloned()
-            .expect("Entity not found!");
-        let t_type_id = TypeId::of::<T>();
-
-        // Case 1: A component that does not exist on the entity is being removed, do nothing
-        if !old_sig.contains(&t_type_id) {
-            return;
-        }
-
-        let mut new_sig = old_sig.clone();
-        new_sig.remove(&t_type_id);
-
-        // Case 2: Migration needed.
-        self.migrate_components::<T>(entity, old_sig, old_idx, new_sig, None::<Box<T>>);
-    }
-
-    /// Internal helper to migrate an entity between archetypes
-    fn migrate_components<T: Component>(
-        &mut self,
-        entity: &Entity,
-        old_sig: Signature,
-        old_idx: usize,
-        new_sig: Signature,
-        component: Option<Box<T>>,
-    ) {
-        // Ensure the target archetype exists
-        if !self.archetypes.contains_key(&new_sig) {
-            let new_arch = Archetype::new(&new_sig, &self.registry);
-            self.archetypes.insert(new_sig.clone(), new_arch);
-        }
-
-        // Use raw pointers to avoid double mutable borrowing from the same HashMap
-        //
-        // This is safe because:
-        // 1. We know old_sig != new_sig
-        // 2. We are not modifying the HashMap while iterating over it
-        let old_arch_ptr: *mut Archetype = self
-            .archetypes
-            .get_mut(&old_sig)
-            .expect("Old archetype missing!");
-        let new_arch_ptr: *mut Archetype = self
-            .archetypes
-            .get_mut(&new_sig)
-            .expect("New archetype missing!");
-
-        unsafe {
-            let old_arch = &mut *old_arch_ptr;
-            let new_arch = &mut *new_arch_ptr;
-
-            // 1. Move components in the new archetype from the old archetype to the new one
-            for type_id in old_sig.intersection(&new_sig) {
-                let src_col = old_arch.columns.get_mut(type_id).unwrap();
-                let dst_col = new_arch.columns.get_mut(type_id).unwrap();
-
-                let info = self.registry.get(type_id).unwrap();
-                (info.move_fn)(src_col.as_mut(), dst_col.as_mut(), old_idx);
-            }
-
-            // 2. Add or remove the component from the new archetype
-            if let Some(component) = component {
-                // Add component
-                let col = new_arch
-                    .columns
-                    .get_mut(&TypeId::of::<T>())
-                    .unwrap()
-                    .downcast_mut::<Vec<T>>()
-                    .unwrap();
-                col.push(*component);
-            } else {
-                // Remove component
-                let col = old_arch.columns.get_mut(&TypeId::of::<T>()).unwrap();
-                let info = self.registry.get(&TypeId::of::<T>()).unwrap();
-                (info.remove_fn)(col.as_mut(), old_idx);
-            }
-
-            // 3. Move the entity from the old archetype to the new one
-            new_arch.entities.push(*entity);
-            old_arch.entities.swap_remove(old_idx);
-
-            // 4. Update index for the entity swapped in the old archetype
-            if old_idx < old_arch.entities.len() {
-                let moved_entity = old_arch.entities[old_idx];
-                if let Some(esig) = self.entity_signatures.get_mut(&moved_entity.id) {
-                    esig.1 = old_idx;
-                }
-            }
-
-            // 5. Update the entity's signature and its new index
-            self.entity_signatures
-                .insert(entity.id, (new_sig, new_arch.len() - 1));
-        }
-    }
-
-    pub fn get_component<T: Component>(&self, entity: &Entity) -> Option<&T> {
-        let (sig, idx) = self.entity_signatures.get(&entity.id)?;
-        let arch = self.archetypes.get(sig)?;
-        let col = arch.columns.get(&TypeId::of::<T>())?;
-        let vec = col.downcast_ref::<Vec<T>>()?;
-
-        vec.get(*idx)
-    }
-
-    pub fn query_component<T: Component>(&self) -> Vec<&T> {
-        let type_id = TypeId::of::<T>();
-        let mut components = Vec::new();
-
-        for (sig, arch) in &self.archetypes {
-            if sig.contains(&type_id) {
-                if let Some(col) = arch.columns.get(&type_id) {
-                    let vec = col.downcast_ref::<Vec<T>>().unwrap();
-                    components.extend(vec.iter());
-                }
-            }
-        }
-
-        components
-    }
-
-    pub fn query_component_mut<T: Component>(&mut self) -> Vec<&mut T> {
-        let type_id = TypeId::of::<T>();
-        let mut components = Vec::new();
-
-        for (sig, arch) in &mut self.archetypes {
-            if sig.contains(&type_id) {
-                if let Some(col) = arch.columns.get_mut(&type_id) {
-                    let vec = col.downcast_mut::<Vec<T>>().unwrap();
-                    components.extend(vec.iter_mut());
-                }
-            }
-        }
-
-        components
-    }
-}
-
-#[derive(Default)]
+/// An alternative [`World`] implementation that uses an archetype-based storage model.
+///
+/// This world organizes entities into [`Archetype`]s based on the components they have.
+/// This approach is often more performant for systems that iterate over entities with
+/// a specific set of components, as it improves data locality.
+///
+/// This struct is only available when the `archetypes` feature is enabled.
+///
+/// # Examples
+///
+/// Spawning an entity and adding the built-in [`Health`] component
+///
+/// ```rust
+/// # use necs::{ArchetypedWorld, builtins::Health};
+///
+/// let mut world = ArchetypedWorld::new();
+/// let entity = world.spawn();
+///
+/// world.add_component(&entity, Health::at_max(100f64));
+///
+/// assert!(world.get_component::<Health>(&entity).is_some());
+/// assert_eq!(world.query_component::<Health>().len(), 1);
+/// ```
+///
+/// Adding multiple components at a time:
+/// ```rust
+/// # use necs::{ArchetypedWorld, builtins::{Health, Position, Velocity}};
+/// # let mut world = ArchetypedWorld::new();
+/// # let entity = world.spawn();
+///
+/// world.add_components(&entity, (
+///     Health::at_max(100f64),
+///     Position::origin(),
+///     Velocity::stationary()
+/// ));
+///
+/// assert_eq!(world.get_entity_signature(&entity).unwrap().0.len(), 3);
+/// assert!(world.get_component::<Health>(&entity).is_some());
+/// assert!(world.get_component::<Position>(&entity).is_some());
+/// assert!(world.get_component::<Velocity>(&entity).is_some());
+/// ```
+///
+/// Removing a component:
+/// ```rust
+/// # use necs::{ArchetypedWorld, builtins::Health};
+/// # let mut world = ArchetypedWorld::new();
+/// # let entity = world.spawn();
+/// # world.add_component(&entity, Health::at_max(100f64));
+///
+/// world.remove_component::<Health>(&entity);
+///
+/// assert!(world.get_component::<Health>(&entity).is_none());
+/// assert_eq!(world.query_component::<Health>().len(), 0);
+/// ```
+///
+/// Removing multiple components:
+/// ```rust
+/// # use necs::{ArchetypedWorld, builtins::{Health, Position, Velocity, Name}};
+/// # let mut world = ArchetypedWorld::new();
+/// # let entity = world.spawn();
+///
+/// world.add_components(&entity, (
+///     Health::at_max(100f64),
+///     Position::origin(),
+///     Velocity::stationary()
+/// ));
+///
+/// world.remove_components::<(Health, Position, Name)>(&entity);
+///
+/// assert_eq!(world.get_entity_signature(&entity).unwrap().0.len(), 1);
+/// assert!(world.get_component::<Velocity>(&entity).is_some());
+///
+/// assert!(world.get_component::<Health>(&entity).is_none());
+/// assert!(world.get_component::<Position>(&entity).is_none());
+/// assert!(world.get_component::<Name>(&entity).is_none());
+/// ```
+///
+/// Despawning an entity:
+/// ```rust
+/// # use necs::{ArchetypedWorld, builtins::Health};
+/// # let mut world = ArchetypedWorld::new();
+/// # let entity = world.spawn();
+///
+/// world.add_component(&entity, Health::at_max(100f64));
+/// world.despawn(&entity);
+///
+/// assert!(!world.is_alive(&entity));
+/// assert!(world.get_component::<Health>(&entity).is_none());
+/// assert_eq!(world.query_component::<Health>().len(), 0);
+///
+/// ```
+///
+/// Querying components and mutating them:
+/// ```rust
+/// # use necs::{ArchetypedWorld, builtins::Health};
+/// # let mut world = ArchetypedWorld::new();
+/// # let entity = world.spawn();
+///
+/// world.add_component(&entity, Health::at_max(100f64));
+///
+/// for _ in 0..5 {
+///     world.query_component_mut::<Health>()
+///         .iter_mut()
+///         .for_each(|c| { c.damage(10f64); });
+/// }
+///
+/// assert_eq!(world.get_component::<Health>(&entity).unwrap().health(), 50f64)
+/// ```
+///
+/// [`Health`]: crate::component::builtins::Health
+/// [`World`]: crate::World
 pub struct ArchetypedWorld {
     entities: EntityStore,
     archetype_store: ArchetypeStore,
 }
 
 impl ArchetypedWorld {
+    /// Creates a new, empty `ArchetypedWorld`.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Spawns a new [`Entity`] in the world.
+    ///
+    /// The new entity will initially have no components and reside in the empty archetype.
     pub fn spawn(&mut self) -> Entity {
         let entity = self.entities.spawn();
         self.archetype_store.spawn_entity(entity);
@@ -298,8 +277,18 @@ impl ArchetypedWorld {
         entity
     }
 
+    pub fn spawn_with<B: Bundle>(&mut self, bundle: B) -> Entity {
+        let entity = self.spawn();
+        self.archetype_store.set_bundle(&entity, bundle);
+        entity
+    }
+
+    /// Despawns an [`Entity`], removing it and all its associated components from the world.
+    ///
+    /// Returns `true` if the entity was successfully despawned, or `false` if the entity
+    /// did not exist or was already dead.
     pub fn despawn(&mut self, entity: &Entity) -> bool {
-        if self.entities.despawn(*entity) {
+        if self.entities.despawn(entity) {
             self.archetype_store.despawn_entity(entity);
             true
         } else {
@@ -307,36 +296,100 @@ impl ArchetypedWorld {
         }
     }
 
+    /// Retrieves the [`EntitySignature`] (the archetype signature and the entity's row index)
+    /// for a given entity, if it exists.
     pub fn get_entity_signature(&self, entity: &Entity) -> Option<&EntitySignature> {
-        self.archetype_store.entity_signatures.get(&entity.id)
+        self.archetype_store.get_entity_signature(entity)
     }
 
+    /// Checks if a given [`Entity`] is currently alive in the world.
     pub fn is_alive(&self, entity: &Entity) -> bool {
-        self.entities.is_alive(*entity)
+        self.entities.is_alive(entity)
     }
 
+    /// Adds a [`Component`] to a specific [`Entity`].
+    ///
+    /// This may cause the entity to migrate to a different [`Archetype`].
+    /// If the entity is not alive, the component is not added.
     pub fn add_component<T: Component>(&mut self, entity: &Entity, component: T) {
         if self.is_alive(entity) {
-            self.archetype_store.add_component(entity, component);
+            self.archetype_store.set(entity, component);
         }
     }
 
+    /// Adds a [`Bundle`] of [`Component`]s to a specific [`Entity`].
+    ///
+    /// This may cause the entity to migrate to a different [`Archetype`].
+    /// If the entity is not alive, the components are not added
+    pub fn add_components<B: Bundle>(&mut self, entity: &Entity, bundle: B) {
+        if self.is_alive(entity) {
+            self.archetype_store.set_bundle(entity, bundle);
+        }
+    }
+
+    /// Removes a [`Component`] from a specific [`Entity`].
+    ///
+    /// This may cause the entity to migrate to a different [`Archetype`].
+    /// If the entity is not alive, this operation has no effect.
     pub fn remove_component<T: Component>(&mut self, entity: &Entity) {
         if self.is_alive(entity) {
-            self.archetype_store.remove_component::<T>(entity);
+            self.archetype_store.remove::<T>(entity);
         }
     }
 
-    pub fn query_component<T: Component>(&self) -> Vec<&T> {
-        self.archetype_store.query_component::<T>()
+    /// Removes a [`Bundle`] of [`Component`]s from a specific [`Entity`].
+    ///
+    /// This may cause the entity to migrate to a different [`Archetype`].
+    /// If the entity is not alive, this operation has no effect.
+    pub fn remove_components<B: Bundle>(&mut self, entity: &Entity) {
+        if self.is_alive(entity) {
+            self.archetype_store.remove_bundle::<B>(entity);
+        }
     }
 
+    pub fn query<Q: QueryTuple>(&'_ self) -> Query<'_, Q> {
+        Query::<Q>::new(&self.archetype_store)
+    }
+
+    pub fn query_mut<Q: QueryTupleMut>(&'_ mut self) -> QueryMut<'_, Q> {
+        QueryMut::<Q>::new(&mut self.archetype_store)
+    }
+
+    /// Returns a list of references to all components of type [`T`] currently in the world.
+    /// This involves iterating through all relevant archetypes.
+    pub fn query_component<T: Component>(&self) -> Vec<&T> {
+        self.archetype_store.query::<T>()
+    }
+
+    /// Returns a list of mutable references to all components of type [`T`] currently in the world.
+    /// This involves iterating through all relevant archetypes.
+    pub fn query_component_mut<T: Component>(&mut self) -> Vec<&mut T> {
+        self.archetype_store.query_mut::<T>()
+    }
+
+    /// Retrieves a reference to a specific component for a specific entity, if it exists.
     pub fn get_component<T: Component>(&self, entity: &Entity) -> Option<&T> {
         if self.is_alive(entity) {
-            self.archetype_store.get_component(entity)
+            self.archetype_store.get(entity)
         } else {
             None
         }
+    }
+
+    pub fn get_archetype_with_only(&self, typeid: &[TypeId]) -> Option<&Archetype> {
+        self.archetype_store.get_archetype_with_only(typeid)
+    }
+
+    pub fn get_archetypes_with(&self, types: &[TypeId]) -> Vec<&Archetype> {
+        self.archetype_store.get_archetypes_with(types)
+    }
+
+    pub fn get_archetype_with_only_mut(&mut self, typeid: &[TypeId]) -> Option<&mut Archetype> {
+        self.archetype_store.get_archetype_with_only_mut(typeid)
+    }
+
+    pub fn get_archetypes_with_mut(&mut self, types: &[TypeId]) -> Vec<&mut Archetype> {
+        self.archetype_store.get_archetypes_with_mut(types)
     }
 }
 
@@ -477,5 +530,30 @@ mod tests {
         aworld.despawn(&e2);
         assert!(aworld.get_component::<Health>(&e2).is_none());
         assert_eq!(aworld.query_component::<Health>().len(), 0);
+    }
+
+    #[test]
+    fn world_spawn_with_bundle() {
+        let mut aworld = ArchetypedWorld::new();
+        let e1 = aworld.spawn_with((Health::at_max(100.0), Position::origin()));
+
+        assert!(aworld.get_component::<Health>(&e1).is_some());
+        assert!(aworld.get_component::<Position>(&e1).is_some());
+    }
+
+    #[test]
+    fn world_remove_components_bundle() {
+        let mut aworld = ArchetypedWorld::new();
+        let e1 = aworld.spawn_with((
+            Health::at_max(100.0),
+            Position::origin(),
+            Velocity::stationary(),
+        ));
+
+        aworld.remove_components::<(Health, Position)>(&e1);
+
+        assert!(aworld.get_component::<Health>(&e1).is_none());
+        assert!(aworld.get_component::<Position>(&e1).is_none());
+        assert!(aworld.get_component::<Velocity>(&e1).is_some());
     }
 }
