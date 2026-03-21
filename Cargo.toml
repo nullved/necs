@@ -1,12 +1,15 @@
 [package]
 name = "necs"
 edition = "2024"
-version = "0.2.0"
+version = "0.2.1"
 description = "An ECS implementation, primarily serving as a learning project"
 license = "MIT"
 repository = "https://github.com/nullved/necs"
 keywords = ["ecs", "entity"]
 categories = ["game-engines", "data-structures"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 archetypes = []

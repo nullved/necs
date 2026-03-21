@@ -23,7 +23,7 @@ Add `necs` to your `Cargo.toml`.
 
 ```toml
 [dependencies]
-necs = "0.2.0" # Adjust path or git url as necessary
+necs = "0.2.0"
 ```
 
 To enable the archetype-based storage:
