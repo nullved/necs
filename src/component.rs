@@ -3,7 +3,6 @@ use crate::util::AnyMap;
 use std::fmt::Debug;
 
 pub mod builtins;
-pub mod maps;
 
 pub trait Component: 'static {}
 impl<T: Sized + 'static> Component for T {}

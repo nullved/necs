@@ -42,6 +42,7 @@ impl AnyMap {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 

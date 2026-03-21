@@ -1,3 +1,5 @@
+#[cfg(feature = "archetypes")]
+pub mod archetype;
 pub mod component;
 pub mod entity;
 pub mod util;
@@ -20,7 +22,7 @@ mod tests {
         assert_eq!(e1.generation, 0);
         assert!(world.get_component::<Health>(e1.id).is_some());
 
-        world.remove(e1);
+        world.despawn(e1);
 
         assert!(!world.is_alive(&e1));
         assert!(world.get_component::<Health>(e1.id).is_none());
@@ -46,7 +48,7 @@ mod tests {
 
         assert!(world.get_component::<Health>(e1.id).is_some());
 
-        world.remove(e1);
+        world.despawn(e1);
         assert!(!world.is_alive(&e1));
         assert!(world.get_component::<Health>(e1.id).is_none());
 
@@ -56,7 +58,7 @@ mod tests {
         assert_eq!(e2.id, 0, "ID was NOT recycled!");
         assert_eq!(e2.generation, 1, "Generation was NOT incremented!");
 
-        world.remove(e1);
+        world.despawn(e1);
 
         assert_eq!(
             world.get_component::<Health>(e2.id),

@@ -16,7 +16,7 @@ impl World {
         self.entities.spawn()
     }
 
-    pub fn remove(&mut self, entity: Entity) -> bool {
+    pub fn despawn(&mut self, entity: Entity) -> bool {
         if self.entities.despawn(entity) {
             self.components.remove_all_for_entity(entity.id);
             true
@@ -56,6 +56,7 @@ impl World {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::component::builtins::{Health, Position, Velocity};
